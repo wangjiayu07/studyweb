@@ -13,6 +13,11 @@
   const CHMAP = new Map(CHAPTERS.map((c) => [c.id, c]));
   const TOTAL = QUESTIONS.length;
   const STORAGE_KEY = "xinghuo-maogai-quiz-v1";
+  const SYNC_STORAGE_KEY = "xinghuo-maogai-sync-v1";
+  const GITHUB_API = "https://api.github.com";
+  const GITHUB_API_VERSION = "2022-11-28";
+  const SYNC_DEBOUNCE_MS = 1200;
+  const SYNC_POLL_MS = 30000;
   const DAILY_GOAL = 20;
   const EXAM_SECONDS = 30 * 60;
   const CHAPTER_SHORT = {
@@ -64,6 +69,9 @@
     grid: '<rect x="4" y="4" width="6" height="6" rx="1"/><rect x="14" y="4" width="6" height="6" rx="1"/><rect x="4" y="14" width="6" height="6" rx="1"/><rect x="14" y="14" width="6" height="6" rx="1"/>',
     lock: '<rect x="5" y="10" width="14" height="10" rx="2.3"/><path d="M8.5 10V7.3a3.5 3.5 0 0 1 7 0V10"/>',
     compass: '<circle cx="12" cy="12" r="8.7"/><path d="m15.6 8.4-2.1 5.1-5.1 2.1 2.1-5.1 5.1-2.1Z"/>',
+    cloud: '<path d="M7 18.6h10.1a4.1 4.1 0 0 0 .5-8.2A6.3 6.3 0 0 0 5.5 9.5 4.6 4.6 0 0 0 7 18.6Z"/>',
+    sync: '<path d="M20 5v5h-5"/><path d="M4 19v-5h5"/><path d="M5.3 8.4A8 8 0 0 1 19 9M18.7 15.6A8 8 0 0 1 5 15"/>',
+    key: '<circle cx="8" cy="15.5" r="4.3"/><path d="m11.1 12.4 8.3-8.3M16 7.5l2.5 2.5M13.5 10l2.2 2.2"/>',
   };
 
   function icon(name, size = 20, extraClass = "") {
@@ -183,36 +191,48 @@
       examHistory: [],
       session: null,
       lastResult: null,
+      updatedAt: 0,
     };
   }
 
-  function loadState() {
+  function normalizeState(parsed) {
     const base = blankState();
+    if (!parsed || typeof parsed !== "object") return base;
+    const loaded = Object.assign(base, parsed);
+    if (!loaded.records || typeof loaded.records !== "object") loaded.records = {};
+    if (!Array.isArray(loaded.wrongIds)) loaded.wrongIds = [];
+    if (!Array.isArray(loaded.favorites)) loaded.favorites = [];
+    if (!loaded.notes || typeof loaded.notes !== "object") loaded.notes = {};
+    if (!loaded.daily || typeof loaded.daily !== "object") loaded.daily = {};
+    if (!Array.isArray(loaded.examHistory)) loaded.examHistory = [];
+    if (loaded.session && (!Array.isArray(loaded.session.qids) || !loaded.session.qids.length)) loaded.session = null;
+    loaded.wrongIds = loaded.wrongIds.filter((id) => QMAP.has(id));
+    loaded.favorites = loaded.favorites.filter((id) => QMAP.has(id));
+    const updatedAt = Number(loaded.updatedAt);
+    loaded.updatedAt = Number.isFinite(updatedAt) ? updatedAt : 0;
+    return loaded;
+  }
+
+  function loadState() {
     try {
       const raw = window.localStorage.getItem(STORAGE_KEY);
-      if (!raw) return base;
-      const parsed = JSON.parse(raw);
-      if (!parsed || typeof parsed !== "object") return base;
-      const loaded = Object.assign(base, parsed);
-      if (!loaded.records || typeof loaded.records !== "object") loaded.records = {};
-      if (!Array.isArray(loaded.wrongIds)) loaded.wrongIds = [];
-      if (!Array.isArray(loaded.favorites)) loaded.favorites = [];
-      if (!loaded.notes || typeof loaded.notes !== "object") loaded.notes = {};
-      if (!loaded.daily || typeof loaded.daily !== "object") loaded.daily = {};
-      if (!Array.isArray(loaded.examHistory)) loaded.examHistory = [];
-      if (loaded.session && (!Array.isArray(loaded.session.qids) || !loaded.session.qids.length)) loaded.session = null;
-      loaded.wrongIds = loaded.wrongIds.filter((id) => QMAP.has(id));
-      loaded.favorites = loaded.favorites.filter((id) => QMAP.has(id));
-      return loaded;
+      if (!raw) return blankState();
+      return normalizeState(JSON.parse(raw));
     } catch (error) {
-      return base;
+      return blankState();
     }
   }
 
   let state = loadState();
   let storageOk = true;
+  let syncConfig = loadSyncConfig();
+  let syncDebounceTimer = null;
+  let syncPollTimer = null;
+  let syncInFlight = false;
+  let syncConnecting = false;
+  let syncQueued = false;
 
-  function saveState() {
+  function writeLocalState() {
     try {
       window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
       storageOk = true;
@@ -221,12 +241,21 @@
     }
   }
 
+  function saveState(options) {
+    const opts = options || {};
+    if (!opts.fromRemote) state.updatedAt = Math.max(Date.now(), (Number(state.updatedAt) || 0) + 1);
+    writeLocalState();
+    if (!opts.fromRemote) scheduleSync();
+  }
+
   const ui = {
     bankQuery: "",
     bankChapter: "all",
     bankType: "all",
     bankLimit: 16,
     resultFilter: "all",
+    syncDraft: null,
+    syncFormError: "",
   };
 
   let pendingConfirm = null;
@@ -560,7 +589,9 @@
       '<button type="button" class="text-link-btn" data-action="open-data">' +
       icon("chart", 13) +
       "学习数据</button>" +
-      '<span class="side-foot-note">本机保存</span>' +
+      '<button type="button" class="text-link-btn sync-link" data-action="open-sync" data-sync-button>' +
+      syncDotHtml() +
+      "云同步</button>" +
       "</div>";
 
     dom.mobileHeader.innerHTML =
@@ -570,9 +601,16 @@
       "</span>" +
       "<strong>星火刷题</strong><small>毛概选择题</small>" +
       "</a>" +
+      '<span class="mobile-header-actions">' +
+      '<button type="button" class="mobile-header-note" data-action="open-sync" data-sync-button>' +
+      icon("cloud", 14) +
+      "<span>云同步</span>" +
+      syncDotHtml() +
+      "</button>" +
       '<button type="button" class="mobile-header-note" data-action="open-data" aria-label="查看学习数据">' +
       icon("chart", 14) +
-      "<span>学习数据</span></button>";
+      "<span>学习数据</span></button>" +
+      "</span>";
 
     const mobileItem = (key, href, label, iconName) =>
       '<a class="mobile-nav-item' +
@@ -596,6 +634,7 @@
       mobileItem("bank", "#/bank", "题库", "book") +
       mobileItem("wrong", "#/wrong", "错题", "wrong") +
       mobileItem("favorites", "#/favorites", "收藏", "star");
+    updateSyncIndicators();
   }
 
   function clearTimer() {
@@ -730,7 +769,7 @@
   }
 
   function closeAllDialogs() {
-    [dom.confirmDialog, dom.paletteDialog, dom.dataDialog].forEach((dialog) => {
+    [dom.confirmDialog, dom.paletteDialog, dom.dataDialog, dom.syncDialog].forEach((dialog) => {
       if (dialog && dialog.open) dialog.close();
     });
   }
@@ -901,6 +940,9 @@
     const answeredPercent = Math.round((stats.answered / TOTAL) * 100);
     const active = state.session;
     const activeDone = active ? sessionDoneCount(active) : 0;
+    const syncFootnote = isSyncEnabled()
+      ? "学习记录保存在本机并自动同步到 GitHub 私有仓库"
+      : "学习记录仅保存在当前浏览器";
     const hour = new Date().getHours();
     const greeting = hour < 5 ? "夜深了" : hour < 11 ? "上午好" : hour < 13 ? "中午好" : hour < 18 ? "下午好" : "晚上好";
     const activeName =
@@ -1038,9 +1080,16 @@
       "<h1>" +
       greeting +
       "，<em>同学</em></h1></div>" +
+      '<div class="home-head-actions">' +
+      '<button type="button" class="btn btn-soft btn-sm home-sync-btn" data-action="open-sync" data-sync-button>' +
+      icon("cloud", 15) +
+      "云同步" +
+      syncDotHtml() +
+      "</button>" +
       '<button type="button" class="btn btn-soft btn-sm home-data-btn" data-action="open-data">' +
       icon("chart", 15) +
       "学习数据</button>" +
+      "</div>" +
       "</header>" +
       '<section class="hero-card" aria-labelledby="hero-title">' +
       '<div class="hero-copy">' +
@@ -1106,7 +1155,9 @@
       "</div></section>" +
       '<div class="home-foot">题库共 ' +
       TOTAL +
-      " 道选择题 · 内容整理自原始 DOCX 题库 · 学习记录仅保存在当前浏览器</div>" +
+      " 道选择题 · 内容整理自原始 DOCX 题库 · " +
+      syncFootnote +
+      "</div>" +
       "</section>"
     );
   }
@@ -1953,6 +2004,793 @@
   }
 
   // ------------------------------------------------------------------------
+  // Optional GitHub sync (private repository via the Contents API)
+  // ------------------------------------------------------------------------
+
+  function normalizeSyncPath(value) {
+    let path = String(value == null ? "" : value)
+      .trim()
+      .replace(/\\/g, "/")
+      .replace(/\/+/g, "/")
+      .replace(/^\/+|\/+$/g, "");
+    if (!path) return "progress.json";
+    if (path.length > 180) return null;
+    if (path.split("/").some((segment) => !segment || segment === "." || segment === "..")) return null;
+    return path;
+  }
+
+  function loadSyncConfig() {
+    try {
+      const raw = window.localStorage.getItem(SYNC_STORAGE_KEY);
+      if (!raw) return null;
+      const saved = JSON.parse(raw);
+      if (!saved || typeof saved !== "object" || !saved.owner || !saved.repo || !saved.token) return null;
+      return {
+        owner: String(saved.owner).trim(),
+        repo: String(saved.repo).trim(),
+        branch: typeof saved.branch === "string" ? saved.branch.trim() : "",
+        path: normalizeSyncPath(saved.path) || "progress.json",
+        token: String(saved.token),
+        lastSha: saved.lastSha || null,
+        lastSyncedAt: Number(saved.lastSyncedAt) || 0,
+        lastRemoteUpdatedAt: Number(saved.lastRemoteUpdatedAt) || 0,
+        lastError: typeof saved.lastError === "string" ? saved.lastError : "",
+        lastErrorAt: Number(saved.lastErrorAt) || 0,
+        defaultBranch: typeof saved.defaultBranch === "string" ? saved.defaultBranch : "",
+      };
+    } catch (error) {
+      return null;
+    }
+  }
+
+  function persistSyncConfig() {
+    try {
+      if (syncConfig) window.localStorage.setItem(SYNC_STORAGE_KEY, JSON.stringify(syncConfig));
+      else window.localStorage.removeItem(SYNC_STORAGE_KEY);
+    } catch (error) {
+      // The local study record still works if storage is unavailable.
+    }
+  }
+
+  function isSyncEnabled() {
+    return !!(syncConfig && syncConfig.owner && syncConfig.repo && syncConfig.token);
+  }
+
+  function encodeBase64Utf8(value) {
+    const bytes = new TextEncoder().encode(value);
+    let binary = "";
+    const chunk = 0x8000;
+    for (let i = 0; i < bytes.length; i += chunk) {
+      binary += String.fromCharCode.apply(null, bytes.subarray(i, i + chunk));
+    }
+    return btoa(binary);
+  }
+
+  function decodeBase64Utf8(value) {
+    const binary = atob(String(value).replace(/\s+/g, ""));
+    const bytes = new Uint8Array(binary.length);
+    for (let i = 0; i < binary.length; i += 1) bytes[i] = binary.charCodeAt(i);
+    return new TextDecoder().decode(bytes);
+  }
+
+  function githubHeaders(token) {
+    return {
+      Accept: "application/vnd.github+json",
+      Authorization: "Bearer " + token,
+      "X-GitHub-Api-Version": GITHUB_API_VERSION,
+    };
+  }
+
+  async function githubFetch(cfg, apiPath, options) {
+    const opts = options || {};
+    const controller = typeof AbortController !== "undefined" ? new AbortController() : null;
+    const timeoutId = controller ? window.setTimeout(() => controller.abort(), 22000) : null;
+    let response;
+    try {
+      response = await window.fetch(GITHUB_API + apiPath, {
+        method: opts.method || "GET",
+        headers: Object.assign(githubHeaders(cfg.token), opts.body ? { "Content-Type": "application/json" } : {}, opts.headers || {}),
+        body: opts.body ? JSON.stringify(opts.body) : undefined,
+        cache: "no-store",
+        signal: controller ? controller.signal : undefined,
+      });
+    } catch (error) {
+      const wrapped = new Error("网络连接失败");
+      wrapped.network = true;
+      wrapped.name = error && error.name === "AbortError" ? "AbortError" : "NetworkError";
+      throw wrapped;
+    } finally {
+      if (timeoutId) window.clearTimeout(timeoutId);
+    }
+    let data = null;
+    const text = await response.text();
+    if (text) {
+      try {
+        data = JSON.parse(text);
+      } catch (error) {
+        data = null;
+      }
+    }
+    if (!response.ok) {
+      const requestError = new Error((data && data.message) || response.statusText || "GitHub 请求失败");
+      requestError.status = response.status;
+      requestError.details = (data && data.message) || "";
+      throw requestError;
+    }
+    return data;
+  }
+
+  function repoApiRoot(cfg) {
+    return "/repos/" + encodeURIComponent(cfg.owner) + "/" + encodeURIComponent(cfg.repo);
+  }
+
+  function encodedSyncPath(cfg) {
+    return cfg.path.split("/").map((segment) => encodeURIComponent(segment)).join("/");
+  }
+
+  function isValidRemotePayload(payload) {
+    return !!(
+      payload &&
+      typeof payload === "object" &&
+      payload.format === "xinghuo-maogai-progress" &&
+      Number(payload.schemaVersion) === 1 &&
+      payload.data &&
+      typeof payload.data === "object"
+    );
+  }
+
+  function makeRemotePayload(snapshot) {
+    const data = JSON.parse(JSON.stringify(snapshot || state));
+    return {
+      format: "xinghuo-maogai-progress",
+      schemaVersion: 1,
+      app: "星火刷题",
+      updatedAt: Number(data.updatedAt) || 0,
+      savedAt: Date.now(),
+      data,
+    };
+  }
+
+  async function githubGetFile(cfg) {
+    const ref = cfg.branch ? "?ref=" + encodeURIComponent(cfg.branch) : "";
+    let data;
+    try {
+      data = await githubFetch(cfg, repoApiRoot(cfg) + "/contents/" + encodedSyncPath(cfg) + ref);
+    } catch (error) {
+      if (error.status === 404) return { exists: false, sha: null, payload: null };
+      throw error;
+    }
+    if (Array.isArray(data)) {
+      throw new Error("配置的进度路径是目录，请填写具体的 JSON 文件名。");
+    }
+    if (!data || data.type !== "file" || typeof data.content !== "string") {
+      throw new Error("无法读取云端进度文件的内容。");
+    }
+    let payload;
+    try {
+      payload = JSON.parse(decodeBase64Utf8(data.content));
+    } catch (error) {
+      throw new Error("云端进度文件不是有效的 JSON，已取消同步以免覆盖。");
+    }
+    if (!isValidRemotePayload(payload)) {
+      throw new Error("云端文件不是星火刷题的进度文件，请检查填写的路径。");
+    }
+    return { exists: true, sha: data.sha, payload };
+  }
+
+  async function putSyncFile(cfg, payload, sha) {
+    const body = {
+      message: sha ? "chore(sync): update learning progress" : "chore(sync): create learning progress",
+      content: encodeBase64Utf8(JSON.stringify(payload)),
+    };
+    if (cfg.branch) body.branch = cfg.branch;
+    if (sha) body.sha = sha;
+    let result;
+    try {
+      result = await githubFetch(cfg, repoApiRoot(cfg) + "/contents/" + encodedSyncPath(cfg), { method: "PUT", body });
+    } catch (error) {
+      if (error.status === 409 || (error.status === 422 && /sha/i.test(error.details || ""))) {
+        const conflict = new Error("文件在同步过程中被另一台设备更新。");
+        conflict.conflict = true;
+        throw conflict;
+      }
+      throw error;
+    }
+    if (!result || !result.content || !result.content.sha) {
+      throw new Error("GitHub 未返回更新后的文件版本。");
+    }
+    return result.content.sha;
+  }
+
+  function friendlyGitHubError(error) {
+    if (!error) return "同步失败，请稍后再试。";
+    if (error.name === "AbortError") return "连接 GitHub 超时，请检查网络后重试。";
+    if (error.network) return "无法连接 GitHub，请检查网络后重试。";
+    if (error.status === 401) return "Token 无效或已过期，请重新生成后再试。";
+    if (error.status === 403) {
+      const detail = String(error.details || "").toLowerCase();
+      if (detail.indexOf("rate limit") !== -1) return "GitHub API 请求过于频繁，请稍后再试。";
+      if (detail.indexOf("saml") !== -1 || detail.indexOf("sso") !== -1) return "此组织要求 Token 通过 SSO 授权，请先在 GitHub 中完成授权。";
+      return "Token 权限不足：请确认已对该私有仓库授予 Contents 的 Read and write 权限。";
+    }
+    if (error.status === 404) return "未找到仓库或分支：请检查 GitHub 用户名、仓库名和分支名，并确认 Token 可以访问该私有仓库。";
+    if (error.status === 422) return "GitHub 拒绝了写入请求：请确认分支存在，且 Token 拥有 Contents 的读写权限。";
+    return error.message || "同步失败，请稍后再试。";
+  }
+
+  function hasLearningData(source) {
+    if (!source || typeof source !== "object") return false;
+    return !!(
+      (source.records && Object.keys(source.records).length) ||
+      (source.wrongIds && source.wrongIds.length) ||
+      (source.favorites && source.favorites.length) ||
+      (source.notes && Object.keys(source.notes).length) ||
+      (source.examHistory && source.examHistory.length) ||
+      (source.daily && Object.keys(source.daily).length) ||
+      source.session
+    );
+  }
+
+  function formatSyncTime(timestamp) {
+    const d = new Date(timestamp);
+    return formatDateTime(timestamp) + ":" + pad2(d.getSeconds());
+  }
+
+  function branchDisplay(cfg) {
+    return cfg.branch || cfg.defaultBranch || "默认分支";
+  }
+
+  function getSyncStatusInfo() {
+    if (!syncConfig) {
+      return {
+        kind: "off",
+        dot: "is-off",
+        heading: "尚未开启云同步",
+        message: "学习记录目前只保存在当前浏览器。开启后，换浏览器或手机也能接着学。",
+        title: "GitHub 云同步未开启",
+      };
+    }
+    if (syncConnecting) {
+      return {
+        kind: "syncing",
+        dot: "is-syncing",
+        heading: "正在连接 GitHub…",
+        message: "正在验证 Token 与私有仓库权限。",
+        title: "GitHub 云同步正在连接…",
+      };
+    }
+    if (syncInFlight) {
+      return {
+        kind: "syncing",
+        dot: "is-syncing",
+        heading: "正在同步…",
+        message: "正在与 GitHub 私有仓库交换学习进度。",
+        title: "GitHub 云同步进行中…",
+      };
+    }
+    if (syncConfig.lastError) {
+      return {
+        kind: "error",
+        dot: "is-error",
+        heading: "同步遇到问题",
+        message: syncConfig.lastError,
+        title: "GitHub 云同步异常：" + syncConfig.lastError,
+      };
+    }
+    if (syncConfig.lastSyncedAt) {
+      return {
+        kind: "synced",
+        dot: "is-ok",
+        heading: "已连接 GitHub",
+        message: "上次同步：" + formatSyncTime(syncConfig.lastSyncedAt),
+        title: "GitHub 云同步已开启，最近同步 " + formatDateTime(syncConfig.lastSyncedAt),
+      };
+    }
+    return {
+      kind: "idle",
+      dot: "is-idle",
+      heading: "已连接 GitHub",
+      message: "等待首次同步。",
+      title: "GitHub 云同步已连接",
+    };
+  }
+
+  function syncSummaryShort() {
+    const info = getSyncStatusInfo();
+    if (info.kind === "off") return "未开启 · 记录仅保存在当前浏览器";
+    if (info.kind === "syncing") return "正在与 GitHub 同步…";
+    if (info.kind === "error") return "同步异常，点击查看";
+    if (info.kind === "synced") return "已同步 · " + formatDateTime(syncConfig.lastSyncedAt);
+    return "已连接，等待同步";
+  }
+
+  function syncDotHtml() {
+    return '<span class="sync-dot ' + getSyncStatusInfo().dot + '" data-sync-dot aria-hidden="true"></span>';
+  }
+
+  function updateSyncIndicators() {
+    const info = getSyncStatusInfo();
+    document.querySelectorAll("[data-sync-dot]").forEach((dot) => {
+      dot.className = "sync-dot " + info.dot;
+    });
+    document.querySelectorAll("[data-sync-button]").forEach((button) => {
+      button.setAttribute("title", info.title);
+      button.setAttribute("aria-label", info.title);
+    });
+    if (dom.dataDialog && dom.dataDialog.open) renderDataDialogBody();
+  }
+
+  function isUserEditing() {
+    const active = document.activeElement;
+    return !!(active && active.closest && active.closest("input, textarea, select, [contenteditable='true']"));
+  }
+
+  function canAutoApplyRemote() {
+    return document.visibilityState === "visible" && !document.querySelector("dialog[open]") && !isUserEditing();
+  }
+
+  function installRemoteState(payload) {
+    const incoming = normalizeState(payload.data);
+    incoming.updatedAt = Number(payload.updatedAt) || Number(payload.data && payload.data.updatedAt) || 0;
+    state = incoming;
+    try {
+      window.localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+      storageOk = true;
+    } catch (error) {
+      storageOk = false;
+    }
+    ui.resultFilter = "all";
+    refreshPreserveScroll();
+  }
+
+  function scheduleSync(delay) {
+    if (!isSyncEnabled() || syncConnecting) return;
+    window.clearTimeout(syncDebounceTimer);
+    syncDebounceTimer = window.setTimeout(
+      () => {
+        syncDebounceTimer = null;
+        syncNow({ reason: "local-change" });
+      },
+      typeof delay === "number" ? delay : SYNC_DEBOUNCE_MS
+    );
+  }
+
+  async function syncNow(options) {
+    const opts = options || {};
+    if (!isSyncEnabled()) {
+      if (opts.manual) openSyncDialog();
+      return false;
+    }
+    if (syncConnecting) {
+      syncQueued = true;
+      return false;
+    }
+    if (syncInFlight) {
+      syncQueued = true;
+      return false;
+    }
+    syncInFlight = true;
+    updateSyncIndicators();
+    if (dom.syncDialog && dom.syncDialog.open) renderSyncDialogBody();
+
+    const cfgAtStart = syncConfig;
+    const localAtStart = Number(state.updatedAt) || 0;
+    const hadErrorBefore = syncConfig.lastError || "";
+    let scheduleDelay = 700;
+
+    try {
+      const remote = await githubGetFile(cfgAtStart);
+      if (syncConfig !== cfgAtStart) return false;
+
+      if (remote.exists) {
+        const remoteAt = Number(remote.payload.updatedAt) || 0;
+        if (remoteAt > localAtStart) {
+          if ((Number(state.updatedAt) || 0) !== localAtStart) {
+            syncQueued = true;
+            return false;
+          }
+          if (!opts.manual && !canAutoApplyRemote()) {
+            if (!document.querySelector("dialog[open]")) {
+              syncQueued = true;
+              scheduleDelay = 2600;
+            }
+            return false;
+          }
+          syncConfig.lastSha = remote.sha;
+          syncConfig.lastSyncedAt = Date.now();
+          syncConfig.lastRemoteUpdatedAt = remoteAt;
+          syncConfig.lastError = "";
+          syncConfig.lastErrorAt = 0;
+          persistSyncConfig();
+          installRemoteState(remote.payload);
+          if (opts.manual || opts.notify) showToast("已拉取 GitHub 上的最新学习进度。");
+          return true;
+        }
+      }
+
+      if ((Number(state.updatedAt) || 0) !== localAtStart) {
+        syncQueued = true;
+        return false;
+      }
+
+      if (
+        remote.exists &&
+        remote.sha === cfgAtStart.lastSha &&
+        (Number(remote.payload.updatedAt) || 0) === localAtStart
+      ) {
+        syncConfig.lastSyncedAt = Date.now();
+        syncConfig.lastRemoteUpdatedAt = localAtStart;
+        syncConfig.lastError = "";
+        syncConfig.lastErrorAt = 0;
+        persistSyncConfig();
+        if (opts.manual) showToast("已是最新，学习进度已同步。");
+        else if (hadErrorBefore) showToast("GitHub 云同步已恢复。");
+        return true;
+      }
+
+      const snapshot = JSON.parse(JSON.stringify(state));
+      const payload = makeRemotePayload(snapshot);
+      let newSha;
+      try {
+        newSha = await putSyncFile(cfgAtStart, payload, remote.exists ? remote.sha : null);
+      } catch (error) {
+        if (error.conflict) {
+          syncQueued = true;
+          scheduleDelay = 320;
+          if (opts.manual) showToast("云端刚有更新，正在重新同步。");
+          return false;
+        }
+        throw error;
+      }
+      if (syncConfig !== cfgAtStart) return false;
+      syncConfig.lastSha = newSha;
+      syncConfig.lastSyncedAt = Date.now();
+      syncConfig.lastRemoteUpdatedAt = localAtStart;
+      syncConfig.lastError = "";
+      syncConfig.lastErrorAt = 0;
+      persistSyncConfig();
+      if ((Number(state.updatedAt) || 0) !== localAtStart) {
+        syncQueued = true;
+        scheduleDelay = 350;
+      }
+      if (opts.manual) showToast("学习进度已同步到 GitHub 私有仓库。");
+      else if (hadErrorBefore) showToast("GitHub 云同步已恢复。");
+      return true;
+    } catch (error) {
+      if (syncConfig === cfgAtStart) {
+        const message = friendlyGitHubError(error);
+        const isNewError = syncConfig.lastError !== message;
+        syncConfig.lastError = message;
+        syncConfig.lastErrorAt = Date.now();
+        persistSyncConfig();
+        if (opts.manual || isNewError) showToast("云同步失败：" + message, "error");
+      }
+      return false;
+    } finally {
+      syncInFlight = false;
+      updateSyncIndicators();
+      if (dom.syncDialog && dom.syncDialog.open) renderSyncDialogBody();
+      if (syncQueued && !syncConnecting) {
+        syncQueued = false;
+        scheduleSync(scheduleDelay);
+      }
+    }
+  }
+
+  function blankSyncDraft() {
+    return { owner: "", repo: "", branch: "", path: "progress.json", token: "" };
+  }
+
+  function syncDraftFromConfig() {
+    if (!syncConfig) return blankSyncDraft();
+    return {
+      owner: syncConfig.owner,
+      repo: syncConfig.repo,
+      branch: syncConfig.branch || "",
+      path: syncConfig.path || "progress.json",
+      token: syncConfig.token,
+    };
+  }
+
+  function openSyncDialog() {
+    if (dom.dataDialog && dom.dataDialog.open) dom.dataDialog.close();
+    const loaded = loadSyncConfig();
+    if (loaded) syncConfig = loaded;
+    ui.syncDraft = syncDraftFromConfig();
+    ui.syncFormError = "";
+    renderSyncDialogBody();
+    if (!dom.syncDialog.open) dom.syncDialog.showModal();
+  }
+
+  function renderSyncDialogBody() {
+    const cfg = syncConfig;
+    const info = getSyncStatusInfo();
+    const draft = ui.syncDraft || syncDraftFromConfig();
+    const locked = syncConnecting ? " disabled" : "";
+    const disabledSync = syncInFlight || syncConnecting ? " disabled" : "";
+    const statusIcon = info.kind === "error" ? "info" : info.kind === "synced" ? "check" : "cloud";
+    const spinnerClass = info.kind === "syncing" || syncConnecting ? " is-spinning" : "";
+    const repoLine = cfg
+      ? '<p class="sync-repo-line"><span>' +
+        esc(cfg.owner + "/" + cfg.repo) +
+        "</span><span>" +
+        esc(branchDisplay(cfg)) +
+        "</span><span>" +
+        esc(cfg.path) +
+        "</span></p>"
+      : "";
+    const syncAction = cfg
+      ? '<button type="button" class="btn btn-primary btn-sm" data-action="sync-now"' +
+        disabledSync +
+        ">" +
+        icon("sync", 15) +
+        (syncInFlight ? "同步中…" : "立即同步") +
+        "</button>"
+      : "";
+    const fieldsetDisabled = locked;
+    const alphaNumeric = syncConnecting ? ' aria-busy="true"' : "";
+    const repoUrl = cfg
+      ? "https://github.com/" + encodeURIComponent(cfg.owner) + "/" + encodeURIComponent(cfg.repo)
+      : "";
+    const errorBox = ui.syncFormError
+      ? '<div class="sync-form-error" role="alert">' + icon("info", 16) + "<span>" + esc(ui.syncFormError) + "</span></div>"
+      : "";
+    const footer = cfg
+      ? '<div class="sync-footer"><a class="sync-repo-link" href="' +
+        repoUrl +
+        '" target="_blank" rel="noopener noreferrer">' +
+        icon("arrowUpRight", 14) +
+        "在 GitHub 查看仓库</a>" +
+        '<button type="button" class="text-btn danger" data-action="sync-disconnect"' +
+        disabledSync +
+        ">断开同步</button></div>" +
+        '<p class="sync-footnote">断开只会清除本机保存的 Token 和连接设置，不会删除 GitHub 仓库里的进度文件。</p>'
+      : "";
+    const submitLabel = syncConnecting ? "正在验证并同步…" : cfg ? "保存并重新同步" : "连接并开启同步";
+    const actionHint = cfg
+      ? "重新连接前，如果本机和云端都有记录，会采用更新时间较新的一份。"
+      : "连接后会自动上传本机记录，或载入云端已有记录。";
+
+    dom.syncDialogBody.innerHTML =
+      '<div class="sync-body">' +
+      '<div class="sync-status-card is-' +
+      info.kind +
+      '"' +
+      alphaNumeric +
+      '><span class="sync-status-icon' +
+      spinnerClass +
+      '">' +
+      icon(statusIcon, 22) +
+      '</span><div class="sync-status-copy"><h3>' +
+      esc(info.heading) +
+      "</h3><p>" +
+      esc(info.message) +
+      "</p>" +
+      repoLine +
+      "</div>" +
+      syncAction +
+      "</div>" +
+      '<details class="sync-guide"' +
+      (cfg ? "" : " open") +
+      "><summary><span>第一次使用？查看私有仓库与 Token 创建步骤</span>" +
+      icon("chevronDown", 16) +
+      "</summary>" +
+      '<ol class="sync-steps">' +
+      '<li><strong>新建私有仓库：</strong>打开 <a href="https://github.com/new" target="_blank" rel="noopener noreferrer">github.com/new</a>，填写仓库名（例如 <code>maogai-study-progress</code>），Visibility 选择 <strong>Private</strong>。仓库可以留空。</li>' +
+      '<li><strong>创建细粒度 Token：</strong>打开 <a href="https://github.com/settings/personal-access-tokens/new" target="_blank" rel="noopener noreferrer">Fine-grained personal access tokens</a>；Repository access 选择 <em>Only select repositories</em> 并只勾选刚建的私有仓库；Repository permissions 中把 <strong>Contents</strong> 设为 <strong>Read and write</strong>。</li>' +
+      '<li><strong>填写并连接：</strong>换浏览器或手机时，填入同一个仓库和 Token 即可自动同步。Token 只保存在当前浏览器。</li>' +
+      "</ol></details>" +
+      '<form id="sync-form" class="sync-form" novalidate>' +
+      '<div class="sync-form-grid">' +
+      '<label class="sync-field"><span>GitHub 用户名 / 组织</span><input type="text" data-sync-field="owner" value="' +
+      esc(draft.owner) +
+      '" placeholder="例如 octocat" autocomplete="username" autocapitalize="none" spellcheck="false"' +
+      fieldsetDisabled +
+      "></label>" +
+      '<label class="sync-field"><span>进度仓库名</span><input type="text" data-sync-field="repo" value="' +
+      esc(draft.repo) +
+      '" placeholder="maogai-study-progress" autocomplete="off" autocapitalize="none" spellcheck="false"' +
+      fieldsetDisabled +
+      "></label>" +
+      "</div>" +
+      '<div class="sync-form-grid">' +
+      '<label class="sync-field"><span>分支 <small>可选</small></span><input type="text" data-sync-field="branch" value="' +
+      esc(draft.branch) +
+      '" placeholder="留空使用默认分支" autocomplete="off" autocapitalize="none" spellcheck="false"' +
+      fieldsetDisabled +
+      "></label>" +
+      '<label class="sync-field"><span>进度文件路径</span><input type="text" data-sync-field="path" value="' +
+      esc(draft.path) +
+      '" placeholder="progress.json" autocomplete="off" spellcheck="false"' +
+      fieldsetDisabled +
+      "></label>" +
+      "</div>" +
+      '<label class="sync-field"><span>Fine-grained personal access token</span><input type="password" data-sync-field="token" value="' +
+      esc(draft.token) +
+      '" placeholder="github_pat_…" autocomplete="off" autocapitalize="none" spellcheck="false"' +
+      fieldsetDisabled +
+      "></label>" +
+      '<p class="sync-field-hint">Token 仅保存在当前浏览器；请只授予此私有仓库的 <strong>Contents: Read and write</strong> 权限，不要填写账号密码。</p>' +
+      errorBox +
+      '<div class="sync-form-actions"><p>' +
+      esc(actionHint) +
+      '</p><button type="submit" class="btn btn-primary" data-sync-submit' +
+      fieldsetDisabled +
+      ">" +
+      (syncConnecting ? icon("sync", 16, "is-spinning") : "") +
+      submitLabel +
+      "</button></div>" +
+      "</form>" +
+      '<p class="sync-warning">' +
+      icon("lock", 15) +
+      "<span><strong>安全提示：</strong>不要使用 GitHub 账号密码或对所有仓库都有写权限的 Token。公共电脑上使用后，请点击“断开同步”清除本机保存的 Token。</span></p>" +
+      footer +
+      "</div>";
+  }
+
+  async function connectSync() {
+    if (syncConnecting) return;
+    if (syncInFlight) {
+      showToast("当前正在同步，请稍候再修改连接设置。", "error");
+      return;
+    }
+    const draft = ui.syncDraft || blankSyncDraft();
+    const owner = String(draft.owner || "").trim();
+    const repo = String(draft.repo || "").trim();
+    const branch = String(draft.branch || "").trim();
+    const path = normalizeSyncPath(draft.path);
+    const token = String(draft.token || "").trim();
+    const invalidName = /^[A-Za-z0-9_.-]+$/;
+    let validation = "";
+    if (!owner || !repo || !token) validation = "请完整填写 GitHub 用户名 / 组织、仓库名和 Token。";
+    else if (!invalidName.test(owner) || !invalidName.test(repo)) validation = "GitHub 用户名和仓库名只能包含字母、数字、点、下划线和连字符。";
+    else if (!path) validation = "进度文件路径格式不正确，请使用类似 progress.json 的文件名。";
+    if (validation) {
+      ui.syncFormError = validation;
+      renderSyncDialogBody();
+      showToast(validation, "error");
+      return;
+    }
+
+    window.clearTimeout(syncDebounceTimer);
+    syncDebounceTimer = null;
+    syncQueued = false;
+    syncConnecting = true;
+    ui.syncFormError = "";
+    updateSyncIndicators();
+    renderSyncDialogBody();
+    const candidate = {
+      owner,
+      repo,
+      branch,
+      path,
+      token,
+      lastSha: null,
+      lastSyncedAt: 0,
+      lastRemoteUpdatedAt: 0,
+      lastError: "",
+      lastErrorAt: 0,
+      defaultBranch: "",
+    };
+
+    try {
+      const repoInfo = await githubFetch(candidate, repoApiRoot(candidate));
+      if (!repoInfo || repoInfo.private !== true) {
+        const publicError = new Error("PUBLIC_REPO");
+        publicError.code = "PUBLIC_REPO";
+        throw publicError;
+      }
+      candidate.defaultBranch = repoInfo.default_branch || "";
+      if (branch) {
+        try {
+          await githubFetch(candidate, repoApiRoot(candidate) + "/branches/" + encodeURIComponent(branch));
+        } catch (branchError) {
+          if (branchError.status === 404) {
+            const missingBranch = new Error("BAD_BRANCH");
+            missingBranch.code = "BAD_BRANCH";
+            throw missingBranch;
+          }
+          throw branchError;
+        }
+      }
+
+      const remote = await githubGetFile(candidate);
+      let message = "";
+      if (remote.exists) {
+        const remoteAt = Number(remote.payload.updatedAt) || 0;
+        const localAt = Number(state.updatedAt) || 0;
+        if (!hasLearningData(state) || remoteAt > localAt) {
+          syncConfig = Object.assign({}, candidate, {
+            lastSha: remote.sha,
+            lastSyncedAt: Date.now(),
+            lastRemoteUpdatedAt: remoteAt,
+          });
+          persistSyncConfig();
+          installRemoteState(remote.payload);
+          message = "已连接 GitHub，并载入了云端学习进度。";
+        } else {
+          if (!state.updatedAt) state.updatedAt = Date.now();
+          writeLocalState();
+          const newSha = await putSyncFile(candidate, makeRemotePayload(state), remote.sha);
+          syncConfig = Object.assign({}, candidate, {
+            lastSha: newSha,
+            lastSyncedAt: Date.now(),
+            lastRemoteUpdatedAt: Number(state.updatedAt) || 0,
+          });
+          persistSyncConfig();
+          message = "已连接 GitHub，并上传了本机学习进度。";
+        }
+      } else {
+        if (!state.updatedAt) {
+          state.updatedAt = Date.now();
+          writeLocalState();
+        }
+        const newSha = await putSyncFile(candidate, makeRemotePayload(state), null);
+        syncConfig = Object.assign({}, candidate, {
+          lastSha: newSha,
+          lastSyncedAt: Date.now(),
+          lastRemoteUpdatedAt: Number(state.updatedAt) || 0,
+        });
+        persistSyncConfig();
+        message = "已连接 GitHub 云同步，并创建了进度文件。";
+      }
+      ui.syncDraft = syncDraftFromConfig();
+      ui.syncFormError = "";
+      syncConnecting = false;
+      updateSyncIndicators();
+      renderSyncDialogBody();
+      showToast(message);
+    } catch (error) {
+      syncConnecting = false;
+      let message;
+      if (error && error.code === "PUBLIC_REPO") message = "为保护笔记隐私，请把进度仓库设为 Private（私有）后再连接。";
+      else if (error && error.code === "BAD_BRANCH") message = "分支不存在，请留空使用默认分支，或填写正确的分支名。";
+      else message = friendlyGitHubError(error);
+      ui.syncFormError = message;
+      updateSyncIndicators();
+      renderSyncDialogBody();
+      showToast(message, "error");
+    }
+  }
+
+  function requestDisconnectSync() {
+    if (syncConnecting || syncInFlight) {
+      showToast("正在同步，请稍候再断开。", "error");
+      return;
+    }
+    openConfirm({
+      title: "断开 GitHub 云同步？",
+      message: "将清除本机保存的 Token 和连接设置。本机学习记录和 GitHub 仓库里的进度文件不会被删除。",
+      confirmLabel: "断开同步",
+      danger: true,
+      onConfirm: () => {
+        window.clearTimeout(syncDebounceTimer);
+        syncDebounceTimer = null;
+        syncQueued = false;
+        syncConfig = null;
+        persistSyncConfig();
+        ui.syncDraft = blankSyncDraft();
+        ui.syncFormError = "";
+        updateSyncIndicators();
+        if (dom.syncDialog && dom.syncDialog.open) renderSyncDialogBody();
+        showToast("已断开云同步，本机学习记录不受影响。");
+      },
+    });
+  }
+
+  function manualSync() {
+    if (!isSyncEnabled()) {
+      showToast("请先填写仓库信息和 Token。");
+      return;
+    }
+    if (syncInFlight || syncConnecting) {
+      showToast("正在同步，请稍候。");
+      return;
+    }
+    syncNow({ manual: true });
+  }
+
+  // ------------------------------------------------------------------------
   // Actions
   // ------------------------------------------------------------------------
 
@@ -2232,7 +3070,20 @@
 
   function renderDataDialogBody() {
     const stats = getStats();
+    const syncInfo = getSyncStatusInfo();
+    const privacyText = isSyncEnabled()
+      ? "<strong>同步已开启：</strong>学习记录会写入你指定的 GitHub 私有仓库，Token 只保存在当前浏览器。可随时导出备份；更换设备后可在“云同步”中填入同一仓库继续学习。"
+      : "<strong>本机保存：</strong>练习记录、错题、收藏和笔记只保存在当前浏览器，不会上传到网络。开启“云同步”后才会备份到你的 GitHub 私有仓库；也可以先用下方按钮导出备份。";
     dom.dataDialogBody.innerHTML =
+      '<div class="sync-entry"><span class="sync-entry-icon ' +
+      syncInfo.dot +
+      '">' +
+      icon("cloud", 21) +
+      '</span><div class="sync-entry-copy"><strong>GitHub 云同步</strong><span>' +
+      esc(syncSummaryShort()) +
+      '</span></div><button type="button" class="btn btn-soft btn-sm" data-action="open-sync">' +
+      (isSyncEnabled() ? "查看" : "去开启") +
+      "</button></div>" +
       '<div class="data-summary">' +
       "<div><strong>" +
       stats.answered +
@@ -2247,7 +3098,9 @@
       stats.wrong +
       "</strong><span>错题待巩固</span></div>" +
       "</div>" +
-      '<p class="privacy-note"><strong>本机保存：</strong>练习记录、错题、收藏和笔记只保存在当前浏览器，不会上传到网络。清除浏览器数据或更换设备后无法恢复，可以先用下方按钮导出备份。</p>' +
+      '<p class="privacy-note">' +
+      privacyText +
+      "</p>" +
       '<div class="data-actions"><button type="button" class="btn btn-soft btn-sm" data-action="export-data">' +
       icon("download", 15) +
       "导出学习记录</button>" +
@@ -2290,9 +3143,12 @@
   }
 
   function requestReset() {
+    const syncResetNote = isSyncEnabled()
+      ? " 当前已开启 GitHub 云同步，清空后也会在下次同步时清空云端进度文件；GitHub 历史提交仍可找回旧版本。"
+      : "";
     openConfirm({
       title: "清空全部学习数据？",
-      message: "已练进度、错题本、收藏、笔记和模拟考试记录都会被清空，且无法恢复。",
+      message: "已练进度、错题本、收藏、笔记和模拟考试记录都会被清空，且无法恢复。" + syncResetNote,
       confirmLabel: "确认清空",
       danger: true,
       onConfirm: () => {
@@ -2365,6 +3221,18 @@
         break;
       case "request-reset":
         requestReset();
+        break;
+      case "open-sync":
+        openSyncDialog();
+        break;
+      case "close-sync":
+        if (dom.syncDialog.open) dom.syncDialog.close();
+        break;
+      case "sync-now":
+        manualSync();
+        break;
+      case "sync-disconnect":
+        requestDisconnectSync();
         break;
       case "open-palette":
         openPaletteDialog();
@@ -2440,7 +3308,9 @@
       action === "close-data" ||
       action === "request-reset" ||
       action === "close-palette" ||
-      action === "open-palette"
+      action === "open-palette" ||
+      action === "open-sync" ||
+      action === "close-sync"
     ) {
       event.preventDefault();
     }
@@ -2449,6 +3319,16 @@
 
   function handleInput(event) {
     const target = event.target;
+    if (target.matches && target.matches("[data-sync-field]")) {
+      if (!ui.syncDraft) ui.syncDraft = blankSyncDraft();
+      ui.syncDraft[target.dataset.syncField] = target.value;
+      if (ui.syncFormError) {
+        ui.syncFormError = "";
+        const errorBox = dom.syncDialog.querySelector(".sync-form-error");
+        if (errorBox) errorBox.remove();
+      }
+      return;
+    }
     if (target.id === "bank-search") {
       ui.bankQuery = target.value;
       ui.bankLimit = 16;
@@ -2478,6 +3358,13 @@
       ui.bankType = target.value;
       ui.bankLimit = 16;
       renderBankResultsOnly();
+    }
+  }
+
+  function handleSubmit(event) {
+    if (event.target && event.target.id === "sync-form") {
+      event.preventDefault();
+      connectSync();
     }
   }
 
@@ -2534,6 +3421,7 @@
     document.addEventListener("click", handleClick);
     document.addEventListener("input", handleInput);
     document.addEventListener("change", handleChange);
+    document.addEventListener("submit", handleSubmit);
     document.addEventListener("keydown", handleKeyDown);
     dom.confirmCancel.addEventListener("click", () => dom.confirmDialog.close());
     dom.confirmOk.addEventListener("click", () => {
@@ -2545,12 +3433,25 @@
     dom.confirmDialog.addEventListener("close", () => {
       pendingConfirm = null;
     });
-    [dom.confirmDialog, dom.paletteDialog, dom.dataDialog].forEach((dialog) => {
+    [dom.confirmDialog, dom.paletteDialog, dom.dataDialog, dom.syncDialog].forEach((dialog) => {
       dialog.addEventListener("click", (event) => {
         if (event.target === dialog) dialog.close();
       });
     });
+    [dom.dataDialog, dom.syncDialog].forEach((dialog) => {
+      dialog.addEventListener("close", () => {
+        if (isSyncEnabled() && !syncConnecting && !dom.syncDialog.open) syncNow({ reason: "dialog-close" });
+      });
+    });
     window.addEventListener("hashchange", () => renderRoute({ scroll: true }));
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "visible" && !document.querySelector("dialog[open]")) {
+        syncNow({ reason: "visibility" });
+      }
+    });
+    window.addEventListener("online", () => {
+      syncNow({ reason: "online" });
+    });
   }
 
   function init() {
@@ -2566,11 +3467,17 @@
     dom.paletteDialogBody = document.getElementById("palette-dialog-body");
     dom.dataDialog = document.getElementById("data-dialog");
     dom.dataDialogBody = document.getElementById("data-dialog-body");
+    dom.syncDialog = document.getElementById("sync-dialog");
+    dom.syncDialogBody = document.getElementById("sync-dialog-body");
 
     renderShell();
-    document.querySelectorAll("#palette-dialog [data-action='close-palette'], #data-dialog [data-action='close-data']").forEach((button) => {
-      button.innerHTML = icon("x", 18);
-    });
+    document
+      .querySelectorAll(
+        "#palette-dialog [data-action='close-palette'], #data-dialog [data-action='close-data'], #sync-dialog [data-action='close-sync']"
+      )
+      .forEach((button) => {
+        button.innerHTML = icon("x", 18);
+      });
     bindEvents();
     if (!window.location.hash) {
       try {
@@ -2580,6 +3487,18 @@
       }
     }
     renderRoute({ scroll: true });
+    window.setTimeout(() => {
+      if (isSyncEnabled()) syncNow({ reason: "startup" });
+    }, 350);
+    syncPollTimer = window.setInterval(() => {
+      if (
+        document.visibilityState === "visible" &&
+        !document.querySelector("dialog[open]") &&
+        !isUserEditing()
+      ) {
+        syncNow({ reason: "poll" });
+      }
+    }, SYNC_POLL_MS);
   }
 
   if (document.readyState === "loading") {

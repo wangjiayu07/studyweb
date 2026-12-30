@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <meta name="theme-color" content="#76262a">
-  <meta name="description" content="星火刷题：根据毛概选择题题库整理的离线刷题网站，支持章节练习、随机抽题、错题本、收藏与模拟考试。">
+  <meta name="description" content="星火刷题：根据毛概选择题题库整理的刷题网站，支持章节练习、随机抽题、错题本、收藏、模拟考试，以及可选的 GitHub 私有仓库云同步。">
   <title>星火刷题 · 毛概选择题练习</title>
   <link rel="icon" type="image/svg+xml" href="assets/favicon.svg">
   <link rel="stylesheet" href="assets/styles.css">
@@ -47,6 +47,17 @@
       <button type="button" class="icon-btn" data-action="close-data" aria-label="关闭学习数据"></button>
     </div>
     <div id="data-dialog-body"></div>
+  </dialog>
+
+  <dialog id="sync-dialog" class="modal sync-modal" aria-labelledby="sync-dialog-title">
+    <div class="modal-head">
+      <div>
+        <p class="eyebrow">GITHUB SYNC</p>
+        <h2 id="sync-dialog-title">GitHub 云同步</h2>
+      </div>
+      <button type="button" class="icon-btn" data-action="close-sync" aria-label="关闭 GitHub 云同步设置"></button>
+    </div>
+    <div id="sync-dialog-body"></div>
   </dialog>
 
   <noscript>
