@@ -1,0 +1,13 @@
+﻿import path from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { openPage } from './cdp.mjs';
+const here=path.dirname(fileURLToPath(import.meta.url)); const page=await openPage(); const base='http://127.0.0.1:8765/';
+await page.viewport(1440,2200); await page.goto(base+'?shot='+Date.now()+'#/home'); await page.clearStorage(); await page.goto(base+'?shot='+Date.now()+'#/home'); await page.nextPaint(500);
+await page.screenshot(path.join(here,'screens','home-full-1440.png'));
+await page.viewport(1024,1100); await page.goto(base+'?shot='+Date.now()+'#/home'); await page.nextPaint(500);
+await page.screenshot(path.join(here,'screens','home-1024.png'));
+await page.viewport(1440,1000); await page.goto(base+'?shot='+Date.now()+'#/exam'); await page.nextPaint(500);
+await page.screenshot(path.join(here,'screens','exam-intro-1440-fixed.png'));
+console.log(await page.evaluate("[...document.querySelectorAll('.exam-fact strong')].map(e=>({text:e.textContent,rect:[e.getBoundingClientRect().width,e.getBoundingClientRect().height]}))"));
+console.log('problems',page.problems);
+await page.close();

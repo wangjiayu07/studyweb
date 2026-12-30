@@ -1,0 +1,21 @@
+import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { openPage } from "./cdp.mjs";
+
+const here = path.dirname(fileURLToPath(import.meta.url));
+const base = "http://127.0.0.1:8765/";
+const page = await openPage();
+await page.viewport(1440, 1100);
+await page.goto(base + "#/home");
+await page.clearStorage();
+await page.goto(base + "#/home");
+console.log("title:", await page.evaluate("document.title"));
+console.log("h1:", await page.evaluate("document.querySelector('.home-greeting h1')?.textContent"));
+console.log("scrollWidth/clientWidth:", await page.evaluate("[document.documentElement.scrollWidth, document.documentElement.clientWidth]"));
+console.log("problems:", page.problems);
+await page.screenshot(path.join(here, "screens", "home-1440-cdp.png"));
+await page.viewport(390, 844, true);
+await page.goto(base + "#/home");
+console.log("mobile overflow:", await page.evaluate("[document.documentElement.scrollWidth, document.documentElement.clientWidth]"));
+await page.screenshot(path.join(here, "screens", "home-390.png"));
+await page.close();
